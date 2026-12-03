@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+data/petten_hourly.json
+checkpoint_url.txt
+eval_results.json
