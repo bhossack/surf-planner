@@ -8,6 +8,7 @@ Writes eval_results.json.
 import json
 import os
 import re
+import time
 
 import tinker
 try:
@@ -16,33 +17,49 @@ except ImportError:  # mistralai >= 3 moved the client
     from mistralai.client import Mistral
 from tinker import types
 
-from train_tinker import BASE_MODEL, TINKER_BASE_URL, SYSTEM_PROMPT, load_jsonl
+from tml_renderers import chat, renderers
+
+from train_tinker import BASE_MODEL, TINKER_BASE_URL, SYSTEM_PROMPT, load_jsonl, make_messages
 
 def extract_json(text):
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if not m:
+    start = text.find("{")
+    if start == -1:
         return None
     try:
-        return json.loads(m.group(0))
+        obj, _ = json.JSONDecoder().raw_decode(text[start:])
+        return obj
     except json.JSONDecodeError:
         return None
 
-def make_sampler(service, tokenizer, model_path=None):
+def make_sampler(service, renderer, model_path=None):
     return service.create_sampling_client(base_model=BASE_MODEL, model_path=model_path)
 
-def generate(sampling, tokenizer, user_input, max_tokens=300):
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_input},
-    ]
-    prompt_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-    req = types.SampleRequest(
-        prompt=types.TensorData(dtype="int64", data=prompt_ids, shape=[1, len(prompt_ids)]),
-        sampling_params=types.SamplingParams(max_tokens=max_tokens, temperature=0.0),
-    )
-    res = sampling.sample(req).result()
-    return tokenizer.decode(res.tokens)
+def generation_prompt_tokens(renderer, messages):
+    spans, _ = renderer.render_for_completion(messages)
+    prompt_ids = []
+    for span in spans:
+        prompt_ids.extend(span.span.tokens)
+    full = renderer.render_for_sft(messages + [chat.Message(
+        content=chat.Text(text=""), author=chat.Author(kind=chat.AuthorKind.Model))])[0]
+    full_ids = []
+    for span in full.input_token_spans:
+        full_ids.extend(span.span.tokens)
+    header = full_ids[len(prompt_ids):len(prompt_ids) + 2]  # <|message_model|><|content_text|>
+    return prompt_ids + header
+
+def generate(sampling, renderer, user_input, max_tokens=400):
+    messages = make_messages({"input": user_input, "output": ""})[:2]
+    prompt_ids = generation_prompt_tokens(renderer, messages)
+    prompt = types.ModelInput(chunks=[types.EncodedTextChunk(tokens=prompt_ids)])
+    res = sampling.sample(
+        prompt=prompt,
+        num_samples=1,
+        sampling_params=types.SamplingParams(
+            max_tokens=max_tokens, temperature=0.0, stop=renderer.stop()
+        ),
+    ).result()
+    text = renderer.tokenizer.decode(list(res.sequences[0].tokens))
+    return text.split("<|end_message|>")[0].strip()
 
 JUDGE_PROMPT = """You are an impartial judge evaluating two LLM outputs for a surf-forecast task at Petten aan Zee.
 
@@ -58,18 +75,17 @@ OUTPUT A (base model):
 OUTPUT B (fine-tuned model):
 {out_b}
 
-Score each output 1-10 on: (1) valid JSON with the required keys, (2) verdict/score consistent with the reference and the raw numbers in the input, (3) reasons/warnings grounded in the data. Respond with JSON only:
+Score each output 1-10 on: (1) valid JSON with the required keys, (2) verdict/score consistent with the reference and the raw numbers in the input, (3) reasons/warnings grounded in the data. An empty, truncated, or non-JSON output must score 1, never higher. Respond with JSON only:
 {{"score_a": 1-10, "score_b": 1-10, "winner": "a"|"b"|"tie", "rationale": "one sentence"}}"""
 
 def main():
     service = tinker.ServiceClient(base_url=TINKER_BASE_URL, api_key=os.environ["TINKER_API_KEY"])
-    training = service.create_lora_training_client(base_model=BASE_MODEL)
-    tokenizer = training.get_tokenizer()
+    renderer = renderers.Inkling2()
     with open("checkpoint_url.txt") as f:
         ckpt = f.read().strip()
 
-    base_sampler = make_sampler(service, tokenizer, model_path=None)
-    tuned_sampler = make_sampler(service, tokenizer, model_path=ckpt)
+    base_sampler = make_sampler(service, renderer, model_path=None)
+    tuned_sampler = make_sampler(service, renderer, model_path=ckpt)
 
     mistral = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
     eval_set = load_jsonl("data/eval.jsonl")
@@ -81,8 +97,10 @@ def main():
 
     for i, ex in enumerate(eval_set):
         target = json.loads(ex["output"])
-        out_base = generate(base_sampler, tokenizer, ex["input"])
-        out_tuned = generate(tuned_sampler, tokenizer, ex["input"])
+        out_base = generate(base_sampler, renderer, ex["input"])
+        out_tuned = generate(tuned_sampler, renderer, ex["input"])
+        with open("/tmp/eval_raw.jsonl", "a", encoding="utf-8") as rf:
+            rf.write(json.dumps({"i": i, "base": out_base, "tuned": out_tuned}) + "\n")
         p_base, p_tuned = extract_json(out_base), extract_json(out_tuned)
         if p_base:
             stats["base"]["parsed"] += 1
@@ -93,13 +111,21 @@ def main():
 
         judge_in = JUDGE_PROMPT.format(input=ex["input"], target=ex["output"],
                                        out_a=out_base, out_b=out_tuned)
-        resp = mistral.chat.complete(
-            model="mistral-small-latest",
-            messages=[{"role": "user", "content": judge_in}],
-            response_format={"type": "json_object"},
-            temperature=0.0,
-        )
-        verdict = json.loads(resp.choices[0].message.content)
+        verdict = None
+        for attempt in range(4):
+            try:
+                resp = mistral.chat.complete(
+                    model="mistral-small-latest",
+                    messages=[{"role": "user", "content": judge_in}],
+                    response_format={"type": "json_object"},
+                    temperature=0.0,
+                )
+                verdict = json.loads(resp.choices[0].message.content)
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(5 * (attempt + 1))
         stats["base"]["judge_scores"].append(verdict.get("score_a", 0))
         stats["tuned"]["judge_scores"].append(verdict.get("score_b", 0))
         w = verdict.get("winner", "tie")
