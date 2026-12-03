@@ -10,7 +10,10 @@ import os
 import re
 
 import tinker
-from mistralai import Mistral
+try:
+    from mistralai import Mistral
+except ImportError:  # mistralai >= 3 moved the client
+    from mistralai.client import Mistral
 from tinker import types
 
 from train_tinker import BASE_MODEL, TINKER_BASE_URL, SYSTEM_PROMPT, load_jsonl

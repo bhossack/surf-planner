@@ -31,7 +31,7 @@ def main():
     end = date.today()
     start = end - timedelta(days=DAYS_BACK)
     marine = fetch(
-        "https://archive-api.open-meteo.com/v1/archive",
+        "https://marine-api.open-meteo.com/v1/marine",
         {"start_date": start.isoformat(), "end_date": end.isoformat(), "hourly": MARINE_HOURLY},
     )
     weather = fetch(
